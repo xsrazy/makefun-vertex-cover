@@ -1,264 +1,345 @@
-#!/usr/bin/env python3
-"""Exact minimum vertex cover for graphs of up to 40 vertices.
+"""Exact minimum vertex cover for small graphs (N <= 40, T <= 64).
 
-Strategy (design: GPT+, "Exact MVC: Component Kernel"):
-  * split each graph into connected components and solve them separately,
-  * bipartite components are finished with Koenig's theorem
-    (minimum vertex cover = maximum matching, found by augmenting paths),
-  * general components use MVC = n - alpha, where alpha is the size of a
-    maximum clique in the complement graph, found with a Tomita-style
-    bitmask branch-and-bound using greedy colouring bounds.
+Strategy ("Exact MVC: Component Kernel"):
+  * Vertices with a self-loop are forced into every cover.
+  * Leaf reduction: for a leaf v with neighbour u, some minimum cover
+    contains u, so u can be taken and removed.
+  * The remaining graph is split into connected components, each solved
+    independently and summed.
+  * A bipartite component is solved exactly by Koenig's theorem:
+    size of a minimum vertex cover equals size of a maximum matching
+    (found with augmenting paths).
+  * A general component uses MVC = n - alpha, where alpha is the size of
+    a maximum independent set, i.e. a maximum clique in the complement
+    graph.  That clique is found with a Tomita-style bitmask
+    branch-and-bound using a greedy-colouring upper bound.
 
-Input : T, then T graphs, each "N M" followed by M undirected edges "u v"
-        (0-based vertices, duplicate edges allowed).
-Output: one integer per graph, the size of a minimum vertex cover.
+Input format: first integer T, then T graphs.  Each graph is "N M"
+followed by M edges "u v" with 0-based vertices; duplicate edges are
+allowed.  Output is one integer per graph.
 
-Two I/O modes: if /input holds .in files, each becomes /output/<name>.out;
-otherwise stdin is read and answers go to stdout.  Stdlib only, deterministic.
+I/O modes: if /input contains .in files, each is solved into
+/output/<name>.out; otherwise stdin is read and stdout written.
+Standard library only, deterministic, no network.
 """
 
 import os
 import sys
+sys.setrecursionlimit(10000)
 
 
-def iter_bits(mask):
-    """Yield the indices of the set bits in mask, ascending."""
-    while mask:
-        low = mask & -mask
-        yield low.bit_length() - 1
-        mask ^= low
+# ---------------------------------------------------------------- matching
 
+def _max_matching(left_adj, n_right):
+    """Maximum bipartite matching via augmenting paths (Kuhn's algorithm).
 
-def components(adj, n):
-    """Split the graph into connected components.
-
-    Returns a list of vertex lists.  Isolated vertices form size-1
-    components and contribute nothing to a vertex cover.
+    left_adj[i] is the list of right-side neighbours of left vertex i.
+    Returns the size of a maximum matching.
     """
-    unseen = (1 << n) - 1
-    comps = []
-    while unseen:
-        seed = (unseen & -unseen).bit_length() - 1
-        comp_mask = 0
-        stack = [seed]
-        unseen &= ~(1 << seed)
-        while stack:
-            v = stack.pop()
-            comp_mask |= 1 << v
-            fresh = adj[v] & unseen
-            unseen &= ~fresh
-            stack.extend(iter_bits(fresh))
-        comps.append(list(iter_bits(comp_mask)))
-    return comps
+    match_right = [-1] * n_right
 
-
-def local_adjacency(adj, verts):
-    """Relabel a component's vertices to 0..k-1 and rebuild its masks."""
-    pos = {v: i for i, v in enumerate(verts)}
-    local = []
-    for v in verts:
-        mask = 0
-        for u in iter_bits(adj[v]):
-            j = pos.get(u)
-            if j is not None:
-                mask |= 1 << j
-        local.append(mask)
-    return local
-
-
-def bipartite_cover(adj, n):
-    """MVC size if the component is bipartite, else None.
-
-    BFS 2-colouring; on success Koenig's theorem reduces the cover to a
-    maximum matching, computed with Kuhn's augmenting-path search from
-    the colour-0 side.
-    """
-    colour = [-1] * n
-    colour[0] = 0
-    queue = [0]
-    head = 0
-    while head < len(queue):
-        v = queue[head]
-        head += 1
-        for u in iter_bits(adj[v]):
-            if colour[u] == -1:
-                colour[u] = colour[v] ^ 1
-                queue.append(u)
-            elif colour[u] == colour[v]:
-                return None  # odd cycle: not bipartite
-
-    match_of = [-1] * n  # colour-1 vertex -> matched colour-0 vertex
-    seen_stamp = [0] * n
-    stamp = 0
-
-    def augment(v):
-        for u in iter_bits(adj[v]):
-            if seen_stamp[u] == stamp:
+    def augment(u, seen):
+        for w in left_adj[u]:
+            if seen[w]:
                 continue
-            seen_stamp[u] = stamp
-            if match_of[u] == -1 or augment(match_of[u]):
-                match_of[u] = v
+            seen[w] = True
+            if match_right[w] == -1 or augment(match_right[w], seen):
+                match_right[w] = u
                 return True
         return False
 
-    matching = 0
-    for v in range(n):
-        if colour[v] == 0:
-            stamp += 1
-            if augment(v):
-                matching += 1
-    return matching
+    size = 0
+    # Visit high-degree left vertices first; tends to find augmenting
+    # paths sooner.  The order does not affect correctness.
+    order = sorted(range(len(left_adj)), key=lambda i: -len(left_adj[i]))
+    for u in order:
+        if augment(u, [False] * n_right):
+            size += 1
+    return size
 
 
-def greedy_clique(comp_adj, n):
-    """A strong incumbent clique size for the branch-and-bound.
+# ------------------------------------------------------------- max clique
 
-    From every start vertex, repeatedly take the candidate with the most
-    neighbours inside the remaining candidate set (ties: lowest index,
-    so the result is deterministic).
+def _colour_sort(mask, adj):
+    """Greedily colour the vertices in ``mask``.
+
+    Returns (order, colours): vertices grouped by colour class with
+    non-decreasing colour numbers.  Colour classes are independent sets
+    in the graph given by ``adj``, so colours[i] bounds the size of any
+    clique inside order[:i + 1].
+    """
+    order = []
+    colours = []
+    remaining = mask
+    colour = 0
+    while remaining:
+        colour += 1
+        avail = remaining
+        while avail:
+            lsb = avail & -avail
+            v = lsb.bit_length() - 1
+            order.append(v)
+            colours.append(colour)
+            remaining &= ~lsb
+            avail &= ~lsb
+            avail &= ~adj[v]  # neighbours of v need a different colour
+    return order, colours
+
+
+def _popcount(mask):
+    """Number of set bits in a vertex bitmask."""
+    return bin(mask).count("1")
+
+
+def _greedy_clique_lower_bound(adj, n):
+    """Best clique size found by simple greedy passes (a lower bound).
+
+    One pass follows descending degree order; the remaining passes force
+    each vertex to be tried first.  The result seeds the branch-and-bound
+    incumbent so weak branches are pruned from the start.
     """
     best = 0
-    for start in range(n):
-        size = 1
-        cand = comp_adj[start]
-        while cand:
-            pick = -1
-            pick_deg = -1
-            for v in iter_bits(cand):
-                deg = (comp_adj[v] & cand).bit_count()
-                if deg > pick_deg:
-                    pick_deg = deg
-                    pick = v
-            size += 1
-            cand &= comp_adj[pick]
+    degree_order = sorted(range(n), key=lambda v: -_popcount(adj[v]))
+    starts = [degree_order] + [[s] + [v for v in degree_order if v != s]
+                               for s in range(n)]
+    for seq in starts:
+        clique_mask = 0
+        size = 0
+        for v in seq:
+            if clique_mask & ~adj[v] == 0:  # v adjacent to whole clique
+                clique_mask |= 1 << v
+                size += 1
         if size > best:
             best = size
     return best
 
 
-def colour_sort(comp_adj, cand):
-    """Greedy proper colouring of the candidate set.
+def _max_clique_size(adj, n):
+    """Size of a maximum clique; adj[v] is a neighbour bitmask (no self)."""
+    if n == 0:
+        return 0
+    best = [_greedy_clique_lower_bound(adj, n)]
 
-    Returns (vertices, bounds) where bounds[i] is the colour number of
-    vertices[i]; both are ordered so bounds are non-decreasing.  Any
-    clique inside vertices[0..i] has at most bounds[i] vertices, which
-    is the pruning bound used by the search.
-    """
-    vertices = []
-    bounds = []
-    uncoloured = cand
-    colour = 0
-    while uncoloured:
-        colour += 1
-        avail = uncoloured
-        while avail:
-            low = avail & -avail
-            v = low.bit_length() - 1
-            vertices.append(v)
-            bounds.append(colour)
-            uncoloured &= ~low
-            # Only non-neighbours of v may still receive this colour.
-            avail &= ~comp_adj[v]
-            avail &= ~low
-    return vertices, bounds
-
-
-def max_clique_size(comp_adj, n):
-    """Exact maximum clique size, Tomita-style branch-and-bound."""
-    best = greedy_clique(comp_adj, n)
-
-    def expand(cand, size):
-        nonlocal best
-        vertices, bounds = colour_sort(comp_adj, cand)
-        # Walk from the largest bound down; once size + bound cannot
-        # beat the incumbent, every earlier vertex is hopeless too.
-        for i in range(len(vertices) - 1, -1, -1):
-            if size + bounds[i] <= best:
+    def expand(mask, depth):
+        order, colours = _colour_sort(mask, adj)
+        for i in range(len(order) - 1, -1, -1):
+            if depth + colours[i] <= best[0]:
                 return
-            v = vertices[i]
-            branch = cand & comp_adj[v]
-            if branch:
-                expand(branch, size + 1)
-            elif size + 1 > best:
-                best = size + 1
-            cand &= ~(1 << v)
+            v = order[i]
+            new_mask = mask & adj[v]
+            if new_mask:
+                expand(new_mask, depth + 1)
+            elif depth + 1 > best[0]:
+                best[0] = depth + 1
+            mask &= ~(1 << v)
 
     expand((1 << n) - 1, 0)
-    return best
+    return best[0]
 
 
-def component_cover(adj, n):
-    """Minimum vertex cover size of one connected component (n >= 2)."""
-    bip = bipartite_cover(adj, n)
-    if bip is not None:
-        return bip
-    full = (1 << n) - 1
-    complement = [full & ~adj[v] & ~(1 << v) for v in range(n)]
-    alpha = max_clique_size(complement, n)
-    return n - alpha
+# ------------------------------------------------------------ component
+
+def _solve_component(verts, adj_mask):
+    """Minimum vertex cover size of one connected component.
+
+    ``verts`` are the original vertex ids; ``adj_mask`` maps each such id
+    to a neighbour bitmask over original ids.
+    """
+    k = len(verts)
+    if k == 1:
+        return 0
+    index = {v: i for i, v in enumerate(verts)}
+    local_adj = [0] * k
+    for v in verts:
+        m = 0
+        nb = adj_mask[v]
+        while nb:
+            lsb = nb & -nb
+            u = lsb.bit_length() - 1
+            if u in index:
+                m |= 1 << index[u]
+            nb &= ~lsb
+        local_adj[index[v]] = m
+
+    # Try a bipartite colouring.
+    colour = [-1] * k
+    colour[0] = 0
+    stack = [0]
+    bipartite = True
+    while stack and bipartite:
+        v = stack.pop()
+        nb = local_adj[v]
+        while nb:
+            lsb = nb & -nb
+            u = lsb.bit_length() - 1
+            if colour[u] == -1:
+                colour[u] = colour[v] ^ 1
+                stack.append(u)
+            elif colour[u] == colour[v]:
+                bipartite = False
+                break
+            nb &= ~lsb
+
+    if bipartite:
+        left = [v for v in range(k) if colour[v] == 0]
+        right_index = {v: i for i, v in enumerate(
+            v for v in range(k) if colour[v] == 1)}
+        left_adj = []
+        for v in left:
+            neighbours = []
+            nb = local_adj[v]
+            while nb:
+                lsb = nb & -nb
+                neighbours.append(right_index[lsb.bit_length() - 1])
+                nb &= ~lsb
+            left_adj.append(neighbours)
+        return _max_matching(left_adj, len(right_index))
+
+    # General component: MVC = k - alpha, alpha = max clique of complement.
+    # Relabel by complement degree (descending) to strengthen colouring.
+    full = (1 << k) - 1
+    comp_adj = [full & ~local_adj[v] & ~(1 << v) for v in range(k)]
+    perm = sorted(range(k), key=lambda v: -bin(comp_adj[v]).count("1"))
+    pos = [0] * k
+    for new_i, old_v in enumerate(perm):
+        pos[old_v] = new_i
+    relabelled = [0] * k
+    for old_v in range(k):
+        m = 0
+        nb = comp_adj[old_v]
+        while nb:
+            lsb = nb & -nb
+            m |= 1 << pos[lsb.bit_length() - 1]
+            nb &= ~lsb
+        relabelled[pos[old_v]] = m
+    alpha = _max_clique_size(relabelled, k)
+    return k - alpha
 
 
-def solve_graph(n, edges):
-    """Minimum vertex cover size of one graph given as an edge list."""
-    if n <= 1:
+# ------------------------------------------------------------------ graph
+
+def solve_one(n, edges):
+    """Exact minimum vertex cover size of one graph."""
+    if n <= 0:
         return 0
     adj = [0] * n
+    alive = [True] * n
+    answer = 0
+
     for u, v in edges:
-        if u == v:
+        if not (0 <= u < n and 0 <= v < n):
             continue
-        adj[u] |= 1 << v
-        adj[v] |= 1 << u
-    total = 0
-    for verts in components(adj, n):
-        if len(verts) == 1:
-            continue  # isolated vertex: never needed in a cover
-        local = local_adjacency(adj, verts)
-        total += component_cover(local, len(verts))
-    return total
+        if u == v:
+            if alive[u]:
+                alive[u] = False
+                answer += 1
+        else:
+            adj[u] |= 1 << v
+            adj[v] |= 1 << u
+
+    # Clear adjacency bits pointing at removed (forced) vertices.
+    for v in range(n):
+        if not alive[v]:
+            adj[v] = 0
+    for v in range(n):
+        if alive[v]:
+            m = adj[v]
+            cleaned = 0
+            while m:
+                lsb = m & -m
+                if alive[lsb.bit_length() - 1]:
+                    cleaned |= lsb
+                m &= ~lsb
+            adj[v] = cleaned
+
+    # Leaf reduction, repeated: a leaf's neighbour can always be taken.
+    changed = True
+    while changed:
+        changed = False
+        for v in range(n):
+            if not alive[v]:
+                continue
+            deg_mask = adj[v]
+            if deg_mask and (deg_mask & (deg_mask - 1)) == 0:
+                u = deg_mask.bit_length() - 1
+                if alive[u]:
+                    alive[u] = False
+                    answer += 1
+                    # Detach u from all its neighbours.
+                    nb = adj[u]
+                    while nb:
+                        lsb = nb & -nb
+                        adj[lsb.bit_length() - 1] &= ~(1 << u)
+                        nb &= ~lsb
+                    adj[u] = 0
+                    changed = True
+
+    # Split what is left into connected components.
+    visited = [False] * n
+    for start in range(n):
+        if not alive[start] or visited[start] or adj[start] == 0:
+            visited[start] = True
+            continue
+        component = []
+        stack = [start]
+        visited[start] = True
+        while stack:
+            v = stack.pop()
+            component.append(v)
+            nb = adj[v]
+            while nb:
+                lsb = nb & -nb
+                u = lsb.bit_length() - 1
+                if not visited[u]:
+                    visited[u] = True
+                    stack.append(u)
+                nb &= ~lsb
+        answer += _solve_component(component, adj)
+    return answer
 
 
 def solve_text(text):
-    """Parse the whole input text and return the list of answers."""
-    nums = list(map(int, text.split()))
-    if not nums:
-        return []
+    """Solve a whole input text; return the output text."""
+    data = list(map(int, text.split()))
+    if not data:
+        return ""
     pos = 0
-    t = nums[pos]
+    t = data[pos]
     pos += 1
-    answers = []
+    out_lines = []
     for _ in range(t):
-        if pos + 1 >= len(nums):
+        if pos + 1 >= len(data):
             break
-        n = nums[pos]
-        m = nums[pos + 1]
+        n, m = data[pos], data[pos + 1]
         pos += 2
         edges = []
         for _ in range(m):
-            if pos + 1 >= len(nums):
+            if pos + 1 >= len(data):
                 break
-            edges.append((nums[pos], nums[pos + 1]))
+            edges.append((data[pos], data[pos + 1]))
             pos += 2
-        answers.append(solve_graph(n, edges))
-    return answers
+        out_lines.append(str(solve_one(n, edges)))
+    return "\n".join(out_lines) + ("\n" if out_lines else "")
 
 
 def main():
-    in_dir = "/input"
-    names = []
-    if os.path.isdir(in_dir):
-        names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
-    if names:
+    input_dir = "/input"
+    in_files = []
+    if os.path.isdir(input_dir):
+        in_files = sorted(f for f in os.listdir(input_dir)
+                          if f.endswith(".in"))
+    if in_files:
         os.makedirs("/output", exist_ok=True)
-        for name in names:
-            with open(os.path.join(in_dir, name), "r") as fh:
-                answers = solve_text(fh.read())
-            out_path = os.path.join("/output", name[:-3] + ".out")
-            with open(out_path, "w") as fh:
-                fh.write("".join("%d\n" % a for a in answers))
-            os.chmod(out_path, 0o644)
+        for name in in_files:
+            with open(os.path.join(input_dir, name), "r",
+                      encoding="utf-8") as fh:
+                result = solve_text(fh.read())
+            out_name = name[:-3] + ".out"
+            with open(os.path.join("/output", out_name), "w",
+                      encoding="utf-8") as fh:
+                fh.write(result)
     else:
-        answers = solve_text(sys.stdin.read())
-        sys.stdout.write("".join("%d\n" % a for a in answers))
+        sys.stdout.write(solve_text(sys.stdin.read()))
 
 
 if __name__ == "__main__":
